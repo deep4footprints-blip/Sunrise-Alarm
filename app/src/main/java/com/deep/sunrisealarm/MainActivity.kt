@@ -430,10 +430,10 @@ private fun Checklist(tick: Int, refresh: () -> Unit) {
         }
         val sm = c.getSystemService(SensorManager::class.java)
         val hasStep = sm?.getDefaultSensor(Sensor.TYPE_STEP_DETECTOR) != null
-        if (Build.VERSION.SDK_INT >= 29) list += Check(
-            "Step counting",
-            hasStep && granted(Manifest.permission.ACTIVITY_RECOGNITION),
-            if (hasStep) "Counts your walking steps" else "No step sensor on this phone; maths fallback will be used"
+        if (Build.VERSION.SDK_INT >= 29 && hasStep) list += Check(
+            "Step sensor (backup)",
+            granted(Manifest.permission.ACTIVITY_RECOGNITION),
+            "Main counting uses the motion sensor in real time; this adds Android's step sensor as a backup"
         ) { permLauncher.launch(Manifest.permission.ACTIVITY_RECOGNITION) }
 
         list += Check("Send SMS", granted(Manifest.permission.SEND_SMS), "Messages your contact if you fail the check") {

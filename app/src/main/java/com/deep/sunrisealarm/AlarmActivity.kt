@@ -57,9 +57,14 @@ import kotlin.random.Random
 
 class AlarmActivity : ComponentActivity(), SensorEventListener {
 
-    private var stepEvents by mutableStateOf(0)
+    // Steps = max(own real-time accelerometer detection, Android's batched step sensor).
+    private var accelSteps by mutableStateOf(0)
+    private var detectorSteps by mutableStateOf(0)
+    private val stepEvents: Int get() = maxOf(accelSteps, detectorSteps)
+    private val counter = StepCounter { accelSteps = it }
     private var sensorManager: SensorManager? = null
     private var stepSensor: Sensor? = null
+    private var accel: Sensor? = null
     private var torchId: String? = null
     private var torchOn = false
 
@@ -80,7 +85,11 @@ class AlarmActivity : ComponentActivity(), SensorEventListener {
 
         sensorManager = getSystemService(SensorManager::class.java)
         stepSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_STEP_DETECTOR)
-        stepSensor?.let { sensorManager?.registerListener(this, it, SensorManager.SENSOR_DELAY_FASTEST) }
+        accel = sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+        accel?.let { sensorManager?.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }
+        if (detectorPermitted()) {
+            stepSensor?.let { sensorManager?.registerListener(this, it, SensorManager.SENSOR_DELAY_FASTEST, 0) }
+        }
 
         torchId = try {
             val cm = getSystemService(CameraManager::class.java)
@@ -99,18 +108,20 @@ class AlarmActivity : ComponentActivity(), SensorEventListener {
     }
 
     override fun onSensorChanged(event: SensorEvent) {
-        if (event.sensor.type == Sensor.TYPE_STEP_DETECTOR) stepEvents += 1
+        when (event.sensor.type) {
+            Sensor.TYPE_ACCELEROMETER ->
+                counter.onSample(event.values[0], event.values[1], event.values[2], event.timestamp / 1_000_000L)
+            Sensor.TYPE_STEP_DETECTOR -> detectorSteps += 1
+        }
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
 
-    private fun stepsAvailable(): Boolean {
-        if (stepSensor == null) return false
-        if (Build.VERSION.SDK_INT >= 29 &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.ACTIVITY_RECOGNITION) != PackageManager.PERMISSION_GRANTED
-        ) return false
-        return true
-    }
+    private fun detectorPermitted(): Boolean = stepSensor != null && (Build.VERSION.SDK_INT < 29 ||
+        ContextCompat.checkSelfPermission(this, Manifest.permission.ACTIVITY_RECOGNITION) == PackageManager.PERMISSION_GRANTED)
+
+    /** Accelerometer needs no permission and exists on every phone. */
+    private fun stepsAvailable(): Boolean = accel != null || detectorPermitted()
 
     private fun setBrightness(b: Float) {
         val lp = window.attributes
