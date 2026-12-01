@@ -25,10 +25,27 @@ class AlarmReceiver : BroadcastReceiver() {
             }
             Scheduler.A_RING -> {
                 // Skip if already dismissed during the sunrise phase.
-                if (Store.handledRingAt(c) != ringAt) AlarmService.start(c, AlarmService.MODE_RING, ringAt)
+                if (Store.handledRingAt(c) != ringAt) {
+                    Scheduler.scheduleBackup(c, ringAt) // safety net first, before anything can fail
+                    AlarmService.start(c, AlarmService.MODE_RING, ringAt)
+                }
                 Scheduler.scheduleAll(c) // next morning
             }
+            Scheduler.A_BACKUP -> {
+                val unhandled = Store.handledRingAt(c) != ringAt ||
+                    Store.activeMode(c) == AlarmService.MODE_RING
+                if (unhandled) {
+                    Scheduler.scheduleBackup(c, ringAt)
+                    if (!AlarmService.state.value.active) AlarmService.start(c, AlarmService.MODE_RING, ringAt)
+                }
+            }
             Scheduler.A_CHECK -> AlarmService.start(c, AlarmService.MODE_CHECK, ringAt, test)
+            Scheduler.A_CHECK_TIMEOUT -> {
+                // Check not passed and the service isn't handling it (killed): escalate.
+                if (Store.pendingCheck(c) != 0L && !AlarmService.state.value.active) {
+                    AlarmService.start(c, AlarmService.MODE_ESCALATE, ringAt, test)
+                }
+            }
             Scheduler.A_WINDDOWN -> Notifs.windDown(c, ringAt)
             Scheduler.A_BEDTIME -> Notifs.bedtime(c, ringAt)
             Scheduler.A_LOG_BED -> {
@@ -88,10 +105,17 @@ object Notifs {
         if (!canPost(c)) return
         ensureChannels(c)
         val bed = ringAt - Store.sleepWindowFor(c, Logs.dateOf(ringAt)) * 60_000L
+        val warn = Health.warnings(c)
         val n = NotificationCompat.Builder(c, CH_BED)
             .setSmallIcon(R.drawable.ic_sun)
-            .setContentTitle("Wind down: bed at ${timeStr(bed)}")
-            .setContentText("Dim the lights, put the phone on charge outside the bedroom.")
+            .setContentTitle(if (warn.isEmpty()) "Wind down: bed at ${timeStr(bed)}" else "⚠ ${warn.first()}")
+            .setContentText(
+                (warn.drop(1) + "Bed at ${timeStr(bed)}. Dim the lights, phone on charge outside the bedroom.")
+                    .joinToString(" · ")
+            )
+            .setStyle(NotificationCompat.BigTextStyle().bigText(
+                (warn + "Bed at ${timeStr(bed)}. Dim the lights, phone on charge outside the bedroom.").joinToString("\n")
+            ))
             .setContentIntent(openApp(c))
             .setAutoCancel(true)
             .build()
@@ -106,10 +130,14 @@ object Notifs {
             Intent(c, AlarmReceiver::class.java).setAction(Scheduler.A_LOG_BED),
             PendingIntent.FLAG_IMMUTABLE
         )
+        val warn = Health.warnings(c)
         val n = NotificationCompat.Builder(c, CH_BED)
             .setSmallIcon(R.drawable.ic_sun)
-            .setContentTitle("Bedtime. Alarm at ${timeStr(ringAt)}")
-            .setContentText("Tap \"Going to bed\" so tonight is logged.")
+            .setContentTitle(if (warn.isEmpty()) "Bedtime. Alarm at ${timeStr(ringAt)}" else "⚠ ${warn.first()}")
+            .setContentText("Alarm at ${timeStr(ringAt)}. Tap \"Going to bed\" so tonight is logged.")
+            .setStyle(NotificationCompat.BigTextStyle().bigText(
+                (warn + "Alarm at ${timeStr(ringAt)}. Tap \"Going to bed\" so tonight is logged.").joinToString("\n")
+            ))
             .setContentIntent(openApp(c))
             .addAction(0, "Going to bed", logPi)
             .setAutoCancel(true)

@@ -10,6 +10,9 @@ import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
 import android.media.AudioManager
 import android.media.MediaPlayer
+import android.media.ToneGenerator
+import android.net.Uri
+import android.app.NotificationManager
 import android.media.RingtoneManager
 import android.os.Build
 import android.os.Handler
@@ -44,6 +47,7 @@ class AlarmService : Service() {
         const val MODE_SUNRISE = 1
         const val MODE_RING = 2
         const val MODE_CHECK = 3
+        const val MODE_ESCALATE = 4
         const val ACTION_DISMISS = "com.deep.sunrisealarm.DISMISS"
 
         const val CHECK_DELAY_MS = 10 * 60_000L
@@ -55,7 +59,11 @@ class AlarmService : Service() {
         fun start(c: Context, mode: Int, ringAt: Long, test: Boolean = false) {
             val i = Intent(c, AlarmService::class.java)
                 .putExtra("mode", mode).putExtra("ringAt", ringAt).putExtra("test", test)
-            ContextCompat.startForegroundService(c, i)
+            try {
+                ContextCompat.startForegroundService(c, i)
+            } catch (_: Exception) {
+                // Start refused (rare background restriction); the 3-minute backup alarm retries.
+            }
         }
 
         fun dismiss(c: Context, method: String) {
@@ -97,6 +105,10 @@ class AlarmService : Service() {
                 }
             }
             MODE_CHECK -> beginCheck(ringAt, test)
+            MODE_ESCALATE -> {
+                state.value = AlarmState(active = true, mode = MODE_CHECK, ringAt = ringAt, test = test)
+                onCheckFailed()
+            }
             else -> finishAll()
         }
         return START_STICKY
@@ -175,6 +187,10 @@ class AlarmService : Service() {
             checkDeadline = now + CHECK_WINDOW_MS, test = test
         )
         Store.setActive(this, MODE_CHECK, ringAt)
+        val deadline = now + CHECK_WINDOW_MS
+        Store.setPendingCheck(this, deadline)
+        // Backup in AlarmManager in case this service is killed during the window.
+        Scheduler.scheduleCheckTimeout(this, deadline + 20_000L, ringAt, test)
         play(0.35f)
         vibrate(false)
         handler.removeCallbacks(checkTimeoutRunnable)
@@ -184,7 +200,11 @@ class AlarmService : Service() {
 
     /** Check not done in time: full alarm again + message the contact (once a day). */
     private fun onCheckFailed() {
+        if (Store.pendingCheck(this) == 0L) return // already passed or already escalated
+        Store.setPendingCheck(this, 0L)
+        Scheduler.cancelCheckTimeout(this)
         val s = state.value
+        if (!s.test) Scheduler.scheduleBackup(this, s.ringAt)
         if (!s.test) {
             Logs.update(this, Logs.dateOf(s.ringAt)) { it.checkFailed = true }
             sendSmsOnce()
@@ -207,7 +227,11 @@ class AlarmService : Service() {
             return
         }
 
+        Scheduler.cancelBackup(this)
+
         if (s.mode == MODE_CHECK) {
+            Store.setPendingCheck(this, 0L)
+            Scheduler.cancelCheckTimeout(this)
             if (!s.test) Logs.update(this, Logs.dateOf(s.ringAt)) { it.checkPassed = true }
             finishAll()
             return
@@ -248,32 +272,75 @@ class AlarmService : Service() {
         }
     }
 
+    private var toneGen: ToneGenerator? = null
+    private val toneRunnable = object : Runnable {
+        override fun run() {
+            try { toneGen?.startTone(ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD, 1200) } catch (_: Exception) {}
+            handler.postDelayed(this, 1500)
+        }
+    }
+
+    /**
+     * Sound chain: bundled tone (can't be deleted or set to "None") -> system alarm sound
+     * -> raw ToneGenerator beeps. Also lifts total-silence DND and forces alarm volume to max.
+     */
     private fun play(volume: Float) {
         stopPlayerOnly()
+        try {
+            val nm = getSystemService(NotificationManager::class.java)
+            if (nm.isNotificationPolicyAccessGranted &&
+                nm.currentInterruptionFilter == NotificationManager.INTERRUPTION_FILTER_NONE
+            ) nm.setInterruptionFilter(NotificationManager.INTERRUPTION_FILTER_ALARMS)
+        } catch (_: Exception) {
+        }
         try {
             val am = getSystemService(AudioManager::class.java)
             am.setStreamVolume(AudioManager.STREAM_ALARM, am.getStreamMaxVolume(AudioManager.STREAM_ALARM), 0)
         } catch (_: Exception) {
         }
-        val uri = RingtoneManager.getActualDefaultRingtoneUri(this, RingtoneManager.TYPE_ALARM)
-            ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
-            ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-        try {
-            player = MediaPlayer().apply {
-                setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_ALARM)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                        .build()
-                )
-                setDataSource(this@AlarmService, uri)
-                isLooping = true
-                setVolume(volume, volume)
-                prepare()
-                start()
+        val sources = listOfNotNull(
+            Uri.parse("android.resource://$packageName/${R.raw.alarm_tone}"),
+            RingtoneManager.getActualDefaultRingtoneUri(this, RingtoneManager.TYPE_ALARM),
+            RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+        )
+        for (uri in sources) {
+            if (startPlayer(uri, volume)) return
+        }
+        startToneFallback()
+    }
+
+    private fun startPlayer(uri: Uri, volume: Float): Boolean = try {
+        player = MediaPlayer().apply {
+            setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ALARM)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+            )
+            setDataSource(this@AlarmService, uri)
+            isLooping = true
+            setVolume(volume, volume)
+            setOnErrorListener { _, _, _ ->
+                stopPlayerOnly()
+                startToneFallback()
+                true
             }
+            prepare()
+            start()
+        }
+        true
+    } catch (_: Exception) {
+        try { player?.release() } catch (_: Exception) {}
+        player = null
+        false
+    }
+
+    private fun startToneFallback() {
+        try {
+            if (toneGen == null) toneGen = ToneGenerator(AudioManager.STREAM_ALARM, ToneGenerator.MAX_VOLUME)
+            handler.removeCallbacks(toneRunnable)
+            handler.post(toneRunnable)
         } catch (_: Exception) {
-            player = null
         }
     }
 
@@ -288,6 +355,9 @@ class AlarmService : Service() {
     }
 
     private fun stopPlayerOnly() {
+        handler.removeCallbacks(toneRunnable)
+        try { toneGen?.release() } catch (_: Exception) {}
+        toneGen = null
         try { player?.stop() } catch (_: Exception) {}
         try { player?.release() } catch (_: Exception) {}
         player = null

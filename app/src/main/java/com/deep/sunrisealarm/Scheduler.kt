@@ -97,4 +97,38 @@ object Scheduler {
 
     fun scheduleCheck(c: Context, at: Long, ringAt: Long, test: Boolean) =
         setClock(c, at, A_CHECK, ringAt, test)
+
+    /** Fires at the check deadline even if the service was killed in between. */
+    fun scheduleCheckTimeout(c: Context, at: Long, ringAt: Long, test: Boolean) =
+        setClock(c, at, A_CHECK_TIMEOUT, ringAt, test)
+
+    fun cancelCheckTimeout(c: Context) = cancel(c, A_CHECK_TIMEOUT)
+
+    /** Re-fires every 3 min until the ring is handled, in case the service died or never started. */
+    fun scheduleBackup(c: Context, ringAt: Long) {
+        val next = System.currentTimeMillis() + BACKUP_EVERY_MS
+        if (next - ringAt > 90 * 60_000L) return // give up after 90 minutes
+        setClock(c, next, A_BACKUP, ringAt)
+    }
+
+    fun cancelBackup(c: Context) = cancel(c, A_BACKUP)
+
+    const val A_BACKUP = "com.deep.sunrisealarm.BACKUP"
+    const val A_CHECK_TIMEOUT = "com.deep.sunrisealarm.CHECK_TIMEOUT"
+    const val BACKUP_EVERY_MS = 3 * 60_000L
+
+    /** Is the system's next alarm clock ours, at the expected time? */
+    fun armedStatus(c: Context): Pair<Boolean, String> {
+        if (!Store.enabled(c)) return false to "Alarm is switched off"
+        val next = am(c).nextAlarmClock
+            ?: return false to "Not armed. Open the app again; if it repeats, fix Setup"
+        val ring = nextRingTime(c).toInstant().toEpochMilli()
+        val sunrise = ring - SUNRISE_MIN * 60_000L
+        val ours = next.showIntent?.creatorPackage == c.packageName
+        return when {
+            ours && (next.triggerTime == ring || next.triggerTime == sunrise) -> true to "Armed with Android"
+            !ours && next.triggerTime < sunrise -> true to "Armed (another app's alarm is earlier)"
+            else -> false to "Not armed. Open the app again; if it repeats, fix Setup"
+        }
+    }
 }

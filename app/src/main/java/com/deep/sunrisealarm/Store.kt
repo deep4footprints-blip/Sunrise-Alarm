@@ -64,6 +64,13 @@ object Store {
     fun smsSentDay(c: Context) = prefs(c).getLong("smsDay", -1L)
     fun setSmsSentDay(c: Context, v: Long) = prefs(c).edit().putLong("smsDay", v).apply()
 
+    /** Deadline of a check that hasn't been passed yet; 0 = none pending. */
+    fun pendingCheck(c: Context) = prefs(c).getLong("pendingCheck", 0L)
+    fun setPendingCheck(c: Context, v: Long) = prefs(c).edit().putLong("pendingCheck", v).commit()
+
+    fun oemDone(c: Context) = prefs(c).getBoolean("oemDone", false)
+    fun setOemDone(c: Context, v: Boolean) = prefs(c).edit().putBoolean("oemDone", v).apply()
+
     fun activeMode(c: Context) = prefs(c).getInt("activeMode", 0)
     fun activeRingAt(c: Context) = prefs(c).getLong("activeRingAt", 0L)
     fun setActive(c: Context, mode: Int, ringAt: Long) =

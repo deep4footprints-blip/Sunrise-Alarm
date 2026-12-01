@@ -162,6 +162,14 @@ private fun Home(tick: Int, refresh: () -> Unit) {
                     if (!v) guarded(apply) else apply()
                 })
             }
+            val armed = remember(tick) { Scheduler.armedStatus(c) }
+            val warnings = remember(tick) { Health.warnings(c).filterNot { it.startsWith("Alarm is NOT armed") } }
+            Spacer(Modifier.height(8.dp))
+            Text(
+                (if (armed.first) "● " else "✗ ") + armed.second,
+                color = if (armed.first) Good else Bad, fontSize = 13.sp
+            )
+            warnings.forEach { Text("⚠ $it", color = Accent, fontSize = 13.sp) }
             Spacer(Modifier.height(12.dp))
             OutlinedButton(onClick = { guarded { pickWake() } }) { Text("Change wake time") }
         }
@@ -431,6 +439,20 @@ private fun Checklist(tick: Int, refresh: () -> Unit) {
         list += Check("Send SMS", granted(Manifest.permission.SEND_SMS), "Messages your contact if you fail the check") {
             permLauncher.launch(Manifest.permission.SEND_SMS)
         }
+        val nm2 = c.getSystemService(NotificationManager::class.java)
+        list += Check(
+            "Ring through Do Not Disturb", nm2.isNotificationPolicyAccessGranted,
+            "Lets the alarm override total-silence mode"
+        ) { open(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS)) }
+
+        if (Health.needsOemStep()) list += Check(
+            "${Build.MANUFACTURER} autostart & lock screen", Store.oemDone(c),
+            "Allow Autostart, 'Show on lock screen' and 'Display pop-up windows while running in background', then lock Sunrise in Recents. Tap Fix, then come back."
+        ) {
+            if (!Health.openOemAutostart(c)) open(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, pkg))
+            Store.setOemDone(c, true) // can't be read back from the system; marked done once visited
+        }
+
         val pm = c.getSystemService(PowerManager::class.java)
         list += Check(
             "Battery: unrestricted", pm.isIgnoringBatteryOptimizations(c.packageName),
@@ -463,7 +485,7 @@ private fun Checklist(tick: Int, refresh: () -> Unit) {
     }
     Spacer(Modifier.height(6.dp))
     Text(
-        "Also: on Xiaomi/Oppo/Vivo/Samsung, set this app's battery to \"No restrictions\" and allow Autostart.",
+        "Android can't ring if the phone is switched off or the app is force-stopped. Keep the phone charging, and don't swipe Sunrise away on Xiaomi/Oppo/Vivo.",
         color = Muted, fontSize = 12.sp
     )
 }
